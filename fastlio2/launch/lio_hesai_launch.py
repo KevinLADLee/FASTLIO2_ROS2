@@ -23,7 +23,7 @@ def generate_launch_description():
                 executable="lio_node",
                 name="lio_node",
                 output="screen",
-                prefix=['gdb -ex run --args'],
+                # prefix=['gdb -ex run --args'],
                 parameters=[{"config_path": config_path.perform(launch.LaunchContext())}]
             ),
             launch_ros.actions.Node(

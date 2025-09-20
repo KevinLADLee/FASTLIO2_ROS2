@@ -31,16 +31,20 @@ struct NodeConfig
     std::string world_frame = "lidar";
     bool print_time_cost = false;
 };
+
 struct StateData
 {
     bool lidar_pushed = false;
     std::mutex imu_mutex;
     std::mutex lidar_mutex;
+    std::mutex package_mutex;  // 新增：保护同步包处理
+    std::mutex path_mutex;     // 新增：保护路径数据
     double last_lidar_time = -1.0;
     double last_imu_time = -1.0;
     std::deque<IMUData> imu_buffer;
     std::deque<std::pair<double, pcl::PointCloud<pcl::PointXYZINormal>::Ptr>> lidar_buffer;
     nav_msgs::msg::Path path;
+    bool processing = false;   // 新增：标记是否正在处理数据
 };
 
 class LIONode : public rclcpp::Node
@@ -77,8 +81,11 @@ public:
         m_odom_pub = this->create_publisher<nav_msgs::msg::Odometry>("lio_odom", 10000);
         m_tf_broadcaster = std::make_shared<tf2_ros::TransformBroadcaster>(*this);
 
-        m_state_data.path.poses.clear();
-        m_state_data.path.header.frame_id = m_node_config.world_frame;
+        {
+            std::lock_guard<std::mutex> lock(m_state_data.path_mutex);
+            m_state_data.path.poses.clear();
+            m_state_data.path.header.frame_id = m_node_config.world_frame;
+        }
 
         m_kf = std::make_shared<IESKF>();
         m_builder = std::make_shared<MapBuilder>(m_builder_config, m_kf);
@@ -152,8 +159,8 @@ public:
             m_state_data.imu_buffer.emplace_back(V3D(msg->linear_acceleration.x, msg->linear_acceleration.y, msg->linear_acceleration.z),
                                                  V3D(msg->angular_velocity.x, msg->angular_velocity.y, msg->angular_velocity.z),
                                                  timestamp);
-        }   
-     
+        }
+
         m_state_data.last_imu_time = timestamp;
     }
 
@@ -187,8 +194,12 @@ public:
 
     bool syncPackage()
     {
+        std::lock_guard<std::mutex> imu_lock(m_state_data.imu_mutex);
+        std::lock_guard<std::mutex> lidar_lock(m_state_data.lidar_mutex);
+
         if (m_state_data.imu_buffer.empty() || m_state_data.lidar_buffer.empty())
             return false;
+
         if (!m_state_data.lidar_pushed)
         {
             m_package.cloud = m_state_data.lidar_buffer.front().second;
@@ -251,6 +262,7 @@ public:
     {
         if (path_pub->get_subscription_count() <= 0)
             return;
+
         geometry_msgs::msg::PoseStamped pose;
         pose.header.frame_id = frame_id;
         pose.header.stamp = Utils::getTime(time);
@@ -262,8 +274,12 @@ public:
         pose.pose.orientation.y = q.y();
         pose.pose.orientation.z = q.z();
         pose.pose.orientation.w = q.w();
-        m_state_data.path.poses.push_back(pose);
-        path_pub->publish(m_state_data.path);
+
+        {
+            std::lock_guard<std::mutex> lock(m_state_data.path_mutex);
+            m_state_data.path.poses.push_back(pose);
+            path_pub->publish(m_state_data.path);
+        }
     }
 
     void broadCastTF(std::shared_ptr<tf2_ros::TransformBroadcaster> broad_caster, std::string frame_id, std::string child_frame, const double &time)
@@ -286,8 +302,27 @@ public:
 
     void timerCB()
     {
+        // 检查是否正在处理数据，避免重入
+        {
+            std::lock_guard<std::mutex> lock(m_state_data.package_mutex);
+            if (m_state_data.processing)
+                return;
+            m_state_data.processing = true;
+        }
+
+        // 使用RAII确保处理标志被正确重置
+        struct ProcessingGuard {
+            StateData& state_data;
+            ProcessingGuard(StateData& sd) : state_data(sd) {}
+            ~ProcessingGuard() {
+                std::lock_guard<std::mutex> lock(state_data.package_mutex);
+                state_data.processing = false;
+            }
+        } guard(m_state_data);
+
         if (!syncPackage())
             return;
+
         auto t1 = std::chrono::high_resolution_clock::now();
         m_builder->process(m_package);
         auto t2 = std::chrono::high_resolution_clock::now();

@@ -4,6 +4,8 @@
 #include "ikd_Tree.h"
 #include <pcl/filters/voxel_grid.h>
 #include <pcl/common/transforms.h>
+#include <mutex>
+#include <rclcpp/rclcpp.hpp>
 
 struct LocalMap
 {
@@ -32,10 +34,20 @@ public:
     V3D t_wl() { return m_kf->x().t_wi + m_kf->x().r_wi * m_kf->x().t_il; }
 
 private:
+    // 新增：初始化点云容器
+    void initializeCloudContainers(size_t initial_capacity);
+
+    // 新增：确保点云容器有足够的容量
+    void ensureCloudCapacity(size_t required_size);
+
     Config m_config;
     LocalMap m_local_map;
     std::shared_ptr<IESKF> m_kf;
     std::shared_ptr<KD_TREE<PointType>> m_ikdtree;
+
+    // 新增：互斥锁保护点云数据结构
+    mutable std::mutex m_cloud_mutex;
+
     CloudType::Ptr m_cloud_lidar;
     CloudType::Ptr m_cloud_down_lidar;
     CloudType::Ptr m_cloud_down_world;
@@ -45,4 +57,7 @@ private:
     CloudType::Ptr m_effect_norm_vec;
     std::vector<PointVec> m_nearest_points;
     pcl::VoxelGrid<PointType> m_scan_filter;
+
+    // 新增：当前容量追踪
+    size_t m_current_capacity;
 };

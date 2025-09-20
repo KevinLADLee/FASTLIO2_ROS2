@@ -4,13 +4,9 @@ LidarProcessor::LidarProcessor(Config &config, std::shared_ptr<IESKF> kf) : m_co
 {
     m_ikdtree = std::make_shared<KD_TREE<PointType>>();
     m_ikdtree->set_downsample_param(m_config.map_resolution);
-    m_cloud_down_lidar.reset(new CloudType);
-    m_cloud_down_world.reset(new CloudType(15000, 1));
-    m_norm_vec.reset(new CloudType(15000, 1));
-    m_effect_cloud_lidar.reset(new CloudType(15000, 1));
-    m_effect_norm_vec.reset(new CloudType(15000, 1));
-    m_nearest_points.resize(15000);
-    m_point_selected_flag.resize(15000, false);
+
+    // 使用动态初始化，从较小的容量开始
+    initializeCloudContainers(1000);  // 初始容量设为1000
 
     if (m_config.scan_resolution > 0.0)
     {
@@ -23,6 +19,63 @@ LidarProcessor::LidarProcessor(Config &config, std::shared_ptr<IESKF> kf) : m_co
                           { V3D rot_delta = delta.block<3, 1>(0, 0);
                             V3D t_delta = delta.block<3, 1>(3, 0);
                             return (rot_delta.norm() * 57.3 < 0.01) && (t_delta.norm() * 100 < 0.015); });
+}
+
+void LidarProcessor::initializeCloudContainers(size_t initial_capacity)
+{
+    std::lock_guard<std::mutex> lock(m_cloud_mutex);
+
+    m_current_capacity = initial_capacity;
+    m_cloud_down_lidar.reset(new CloudType);
+    m_cloud_down_world.reset(new CloudType());
+    m_norm_vec.reset(new CloudType());
+    m_effect_cloud_lidar.reset(new CloudType());
+    m_effect_norm_vec.reset(new CloudType());
+
+    // PCL点云使用resize来预分配空间
+    m_cloud_down_world->points.reserve(initial_capacity);
+    m_norm_vec->points.reserve(initial_capacity);
+    m_effect_cloud_lidar->points.reserve(initial_capacity);
+    m_effect_norm_vec->points.reserve(initial_capacity);
+
+    m_nearest_points.reserve(initial_capacity);
+    m_point_selected_flag.reserve(initial_capacity);
+}
+
+void LidarProcessor::ensureCloudCapacity(size_t required_size)
+{
+    std::lock_guard<std::mutex> lock(m_cloud_mutex);
+
+    if (required_size <= m_current_capacity)
+        return;
+
+    // 计算新容量，使用1.5倍增长策略
+    size_t new_capacity = std::max(required_size, static_cast<size_t>(m_current_capacity * 1.5));
+
+    auto start = std::chrono::system_clock::now();
+    RCLCPP_INFO(rclcpp::get_logger("LidarProcessor"), "Expanding cloud capacity from %zu to %zu", m_current_capacity, new_capacity);
+
+    // 重新分配容量 - PCL点云使用points.reserve()
+    m_cloud_down_world.reset(new CloudType());
+    m_norm_vec.reset(new CloudType());
+    m_effect_cloud_lidar.reset(new CloudType());
+    m_effect_norm_vec.reset(new CloudType());
+
+    m_cloud_down_world->points.reserve(new_capacity);
+    m_norm_vec->points.reserve(new_capacity);
+    m_effect_cloud_lidar->points.reserve(new_capacity);
+    m_effect_norm_vec->points.reserve(new_capacity);
+
+    m_nearest_points.clear();
+    m_nearest_points.reserve(new_capacity);
+    m_point_selected_flag.clear();
+    m_point_selected_flag.reserve(new_capacity);
+
+    m_current_capacity = new_capacity;
+
+    auto end = std::chrono::system_clock::now();
+    auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count();
+    RCLCPP_INFO(rclcpp::get_logger("LidarProcessor"), "Cloud capacity expansion completed in %ld ms", duration);
 }
 
 void LidarProcessor::trimCloudMap()
@@ -95,6 +148,22 @@ void LidarProcessor::incrCloudMap()
     size_t size = m_cloud_down_lidar->size();
     PointVec point_to_add;
     PointVec point_no_need_downsample;
+
+    // 确保点云容器有足够的容量
+    {
+        std::lock_guard<std::mutex> lock(m_cloud_mutex);
+        if (size > m_cloud_down_world->points.capacity())
+        {
+            m_cloud_down_world->points.resize(size);
+            m_norm_vec->points.resize(size);
+        }
+        if (size > m_nearest_points.size())
+        {
+            m_nearest_points.resize(size);
+            m_point_selected_flag.resize(size, false);
+        }
+    }
+
     for (size_t i = 0; i < size; i++)
     {
         const PointType &p = m_cloud_down_lidar->points[i];
@@ -152,12 +221,6 @@ void LidarProcessor::initCloudMap(PointVec &point_vec)
 
 void LidarProcessor::process(SyncPackage &package)
 {
-    // m_kf->setLossFunction([&](State &s, SharedState &d)
-    //                       { updateLossFunc(s, d); });
-    // m_kf->setStopFunction([&](const V21D &delta) -> bool
-    //                       { V3D rot_delta = delta.block<3, 1>(0, 0);
-    //                         V3D t_delta = delta.block<3, 1>(3, 0);
-    //                         return (rot_delta.norm() * 57.3 < 0.01) && (t_delta.norm() * 100 < 0.015); });
     if (m_config.scan_resolution > 0.0)
     {
         m_scan_filter.setInputCloud(package.cloud);
@@ -167,26 +230,12 @@ void LidarProcessor::process(SyncPackage &package)
     {
         pcl::copyPointCloud(*package.cloud, *m_cloud_down_lidar);
     }
+
     trimCloudMap();
 
-    // Ensure pre-allocated cloud size enough
-
-    if (m_cloud_down_lidar->size() > m_cloud_down_world->size())
-    {
-        auto start = std::chrono::system_clock::now();
-        std::cout << "Preallocated size: " << m_cloud_down_world->size() << std::endl;
-        std::cout << "Reallocate Cloud Size: " << m_cloud_down_lidar->size() << std::endl;
-        auto new_size = m_cloud_down_lidar->size();
-        m_cloud_down_world.reset(new CloudType(new_size, 1));
-        m_norm_vec.reset(new CloudType(new_size, 1));
-        m_effect_cloud_lidar.reset(new CloudType(new_size, 1));
-        m_effect_norm_vec.reset(new CloudType(new_size, 1));
-        m_nearest_points.resize(new_size);
-        m_point_selected_flag.resize(new_size, false);
-        auto end = std::chrono::system_clock::now();
-        std::cout << "Reallocate Time: " << std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count() << " ms" << std::endl;
-    }
-
+    // 确保容量足够，使用线程安全的方式
+    size_t cloud_size = m_cloud_down_lidar->size();
+    ensureCloudCapacity(cloud_size);
 
     m_kf->update();
     incrCloudMap();
@@ -195,6 +244,27 @@ void LidarProcessor::process(SyncPackage &package)
 void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
 {
     size_t size = m_cloud_down_lidar->size();
+
+    // 确保容器大小足够
+    {
+        std::lock_guard<std::mutex> lock(m_cloud_mutex);
+        if (size > m_cloud_down_world->size())
+        {
+            m_cloud_down_world->points.resize(size);
+            m_norm_vec->points.resize(size);
+        }
+        if (size > m_effect_cloud_lidar->points.capacity())
+        {
+            m_effect_cloud_lidar->points.reserve(size);
+            m_effect_norm_vec->points.reserve(size);
+        }
+        if (size > m_nearest_points.size())
+        {
+            m_nearest_points.resize(size);
+            m_point_selected_flag.resize(size, false);
+        }
+    }
+
 
     for (size_t i = 0; i < size; i++)
     {
@@ -234,6 +304,16 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
     }
 
     size_t effect_feat_num = 0;
+    // 确保有效特征点云容器大小足够
+    {
+        std::lock_guard<std::mutex> lock(m_cloud_mutex);
+        if (m_effect_cloud_lidar->points.size() < size)
+        {
+            m_effect_cloud_lidar->points.resize(size);
+            m_effect_norm_vec->points.resize(size);
+        }
+    }
+
     for (size_t i = 0; i < size; i++)
     {
         if (!m_point_selected_flag[i])

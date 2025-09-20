@@ -6,7 +6,7 @@ imu_unit: m/s2 # or g
 
 body_frame: body
 world_frame: lidar
-print_time_cost: false
+print_time_cost: true
 
 lidar_filter_num: 6
 lidar_min_range: 0.5
