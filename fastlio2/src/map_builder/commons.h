@@ -52,6 +52,8 @@ struct Config
     V3D t_il = V3D::Zero();
 
     double lidar_cov_inv = 1000.0;
+
+    std::string imu_unit = "m/s2"; // or "g"
 };
 
 struct IMUData

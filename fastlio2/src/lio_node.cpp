@@ -7,7 +7,7 @@
 // #include <filesystem>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/imu.hpp>
-#include <livox_ros_driver2/msg/custom_msg.hpp>
+// #include <livox_ros_driver2/msg/custom_msg.hpp>
 
 #include "utils.h"
 #include "map_builder/commons.h"
@@ -26,6 +26,7 @@ struct NodeConfig
 {
     std::string imu_topic = "/livox/imu";
     std::string lidar_topic = "/livox/lidar";
+    std::string lidar_type = "livox"; // livox | hesai | velody
     std::string body_frame = "body";
     std::string world_frame = "lidar";
     bool print_time_cost = false;
@@ -50,8 +51,25 @@ public:
         RCLCPP_INFO(this->get_logger(), "LIO Node Started");
         loadParameters();
 
-        m_imu_sub = this->create_subscription<sensor_msgs::msg::Imu>(m_node_config.imu_topic, 10, std::bind(&LIONode::imuCB, this, std::placeholders::_1));
-        m_lidar_sub = this->create_subscription<livox_ros_driver2::msg::CustomMsg>(m_node_config.lidar_topic, 10, std::bind(&LIONode::lidarCB, this, std::placeholders::_1));
+        cbg_timer_  = this->create_callback_group(rclcpp::CallbackGroupType::Reentrant);
+        cbg_imu_    = this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+        cbg_lidar_  = this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+        cbg_service_= this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+
+        imu_sub_options_.callback_group = cbg_imu_;
+        lidar_sub_options_.callback_group = cbg_lidar_;
+
+        m_imu_sub = this->create_subscription<sensor_msgs::msg::Imu>(m_node_config.imu_topic, 10, std::bind(&LIONode::imuCB, this, std::placeholders::_1), imu_sub_options_);
+
+        if (m_node_config.lidar_type == "livox")
+        {
+            RCLCPP_INFO(this->get_logger(), "Lidar Type: Livox");
+            // m_livox_lidar_sub = this->create_subscription<livox_ros_driver2::msg::CustomMsg>(m_node_config.lidar_topic, 10, std::bind(&LIONode::lidarCB, this, std::placeholders::_1), lidar_sub_options_);
+        }
+        else if (m_node_config.lidar_type == "hesai"){
+            RCLCPP_INFO(this->get_logger(), "Lidar Type: Hesai");
+            m_lidar_sub = this->create_subscription<sensor_msgs::msg::PointCloud2>(m_node_config.lidar_topic, 10, std::bind(&LIONode::lidarPc2CB, this, std::placeholders::_1), lidar_sub_options_);
+        }
 
         m_body_cloud_pub = this->create_publisher<sensor_msgs::msg::PointCloud2>("body_cloud", 10000);
         m_world_cloud_pub = this->create_publisher<sensor_msgs::msg::PointCloud2>("world_cloud", 10000);
@@ -64,12 +82,13 @@ public:
 
         m_kf = std::make_shared<IESKF>();
         m_builder = std::make_shared<MapBuilder>(m_builder_config, m_kf);
-        m_timer = this->create_wall_timer(20ms, std::bind(&LIONode::timerCB, this));
+        m_timer = this->create_wall_timer(20ms, std::bind(&LIONode::timerCB, this), cbg_timer_);
     }
 
     void loadParameters()
     {
-        this->declare_parameter("config_path", "");
+        // TODO: Debug value
+        this->declare_parameter("config_path", "/home/kevinlad/projects/livox_ws/src/FASTLIO2_ROS2/fastlio2/config/lio_hesai.yaml");
         std::string config_path;
         this->get_parameter<std::string>("config_path", config_path);
 
@@ -84,6 +103,7 @@ public:
 
         m_node_config.imu_topic = config["imu_topic"].as<std::string>();
         m_node_config.lidar_topic = config["lidar_topic"].as<std::string>();
+        m_node_config.lidar_type = config["lidar_type"].as<std::string>();
         m_node_config.body_frame = config["body_frame"].as<std::string>();
         m_node_config.world_frame = config["world_frame"].as<std::string>();
         m_node_config.print_time_cost = config["print_time_cost"].as<bool>();
@@ -122,14 +142,38 @@ public:
             RCLCPP_WARN(this->get_logger(), "IMU Message is out of order");
             std::deque<IMUData>().swap(m_state_data.imu_buffer);
         }
-        m_state_data.imu_buffer.emplace_back(V3D(msg->linear_acceleration.x, msg->linear_acceleration.y, msg->linear_acceleration.z) * 10.0,
+
+        if(m_builder_config.imu_unit == "g"){
+               m_state_data.imu_buffer.emplace_back(V3D(msg->linear_acceleration.x, msg->linear_acceleration.y, msg->linear_acceleration.z) * 9.81,
                                              V3D(msg->angular_velocity.x, msg->angular_velocity.y, msg->angular_velocity.z),
                                              timestamp);
+        }else if(m_builder_config.imu_unit == "m/s2")
+        {
+            m_state_data.imu_buffer.emplace_back(V3D(msg->linear_acceleration.x, msg->linear_acceleration.y, msg->linear_acceleration.z),
+                                                 V3D(msg->angular_velocity.x, msg->angular_velocity.y, msg->angular_velocity.z),
+                                                 timestamp);
+        }   
+     
         m_state_data.last_imu_time = timestamp;
     }
-    void lidarCB(const livox_ros_driver2::msg::CustomMsg::SharedPtr msg)
+
+    // void lidarCB(const livox_ros_driver2::msg::CustomMsg::SharedPtr msg)
+    // {
+    //     CloudType::Ptr cloud = Utils::livox2PCL(msg, m_builder_config.lidar_filter_num, m_builder_config.lidar_min_range, m_builder_config.lidar_max_range);
+    //     std::lock_guard<std::mutex> lock(m_state_data.lidar_mutex);
+    //     double timestamp = Utils::getSec(msg->header);
+    //     if (timestamp < m_state_data.last_lidar_time)
+    //     {
+    //         RCLCPP_WARN(this->get_logger(), "Lidar Message is out of order");
+    //         std::deque<std::pair<double, pcl::PointCloud<pcl::PointXYZINormal>::Ptr>>().swap(m_state_data.lidar_buffer);
+    //     }
+    //     m_state_data.lidar_buffer.emplace_back(timestamp, cloud);
+    //     m_state_data.last_lidar_time = timestamp;
+    // }
+
+    void lidarPc2CB(const sensor_msgs::msg::PointCloud2::SharedPtr msg)
     {
-        CloudType::Ptr cloud = Utils::livox2PCL(msg, m_builder_config.lidar_filter_num, m_builder_config.lidar_min_range, m_builder_config.lidar_max_range);
+        CloudType::Ptr cloud = Utils::pc2ToPCL(msg, m_builder_config.lidar_filter_num, m_builder_config.lidar_min_range, m_builder_config.lidar_max_range);
         std::lock_guard<std::mutex> lock(m_state_data.lidar_mutex);
         double timestamp = Utils::getSec(msg->header);
         if (timestamp < m_state_data.last_lidar_time)
@@ -273,7 +317,16 @@ public:
     }
 
 private:
-    rclcpp::Subscription<livox_ros_driver2::msg::CustomMsg>::SharedPtr m_lidar_sub;
+    rclcpp::CallbackGroup::SharedPtr cbg_timer_;
+    rclcpp::CallbackGroup::SharedPtr cbg_imu_;
+    rclcpp::CallbackGroup::SharedPtr cbg_lidar_;
+    rclcpp::CallbackGroup::SharedPtr cbg_service_;
+
+    rclcpp::SubscriptionOptions imu_sub_options_;
+    rclcpp::SubscriptionOptions lidar_sub_options_;
+
+    // rclcpp::Subscription<livox_ros_driver2::msg::CustomMsg>::SharedPtr m_livox_lidar_sub;
+    rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr m_lidar_sub;
     rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr m_imu_sub;
 
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr m_body_cloud_pub;
@@ -294,7 +347,11 @@ private:
 int main(int argc, char **argv)
 {
     rclcpp::init(argc, argv);
-    rclcpp::spin(std::make_shared<LIONode>());
+    auto node = std::make_shared<LIONode>();
+    size_t threads = std::min(4u, std::thread::hardware_concurrency());
+    rclcpp::executors::MultiThreadedExecutor exec(rclcpp::ExecutorOptions(), threads);
+    exec.add_node(node);
+    exec.spin();
     rclcpp::shutdown();
     return 0;
 }

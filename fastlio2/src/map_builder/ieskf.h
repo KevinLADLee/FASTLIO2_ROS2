@@ -35,6 +35,7 @@ public:
 };
 struct State
 {
+    EIGEN_MAKE_ALIGNED_OPERATOR_NEW
     static double gravity;
     M3D r_wi = M3D::Identity();
     V3D t_wi = V3D::Zero();

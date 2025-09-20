@@ -5,12 +5,12 @@ LidarProcessor::LidarProcessor(Config &config, std::shared_ptr<IESKF> kf) : m_co
     m_ikdtree = std::make_shared<KD_TREE<PointType>>();
     m_ikdtree->set_downsample_param(m_config.map_resolution);
     m_cloud_down_lidar.reset(new CloudType);
-    m_cloud_down_world.reset(new CloudType(10000, 1));
-    m_norm_vec.reset(new CloudType(10000, 1));
-    m_effect_cloud_lidar.reset(new CloudType(10000, 1));
-    m_effect_norm_vec.reset(new CloudType(10000, 1));
-    m_nearest_points.resize(10000);
-    m_point_selected_flag.resize(10000, false);
+    m_cloud_down_world.reset(new CloudType(15000, 1));
+    m_norm_vec.reset(new CloudType(15000, 1));
+    m_effect_cloud_lidar.reset(new CloudType(15000, 1));
+    m_effect_norm_vec.reset(new CloudType(15000, 1));
+    m_nearest_points.resize(15000);
+    m_point_selected_flag.resize(15000, false);
 
     if (m_config.scan_resolution > 0.0)
     {
@@ -92,22 +92,22 @@ void LidarProcessor::incrCloudMap()
     if (m_cloud_down_lidar->empty())
         return;
     const State &state = m_kf->x();
-    int size = m_cloud_down_lidar->size();
+    size_t size = m_cloud_down_lidar->size();
     PointVec point_to_add;
     PointVec point_no_need_downsample;
-    for (int i = 0; i < size; i++)
+    for (size_t i = 0; i < size; i++)
     {
         const PointType &p = m_cloud_down_lidar->points[i];
         Eigen::Vector3d point(p.x, p.y, p.z);
         point = state.r_wi * (state.r_il * point + state.t_il) + state.t_wi;
-        m_cloud_down_world->points[i].x = point(0);
-        m_cloud_down_world->points[i].y = point(1);
-        m_cloud_down_world->points[i].z = point(2);
-        m_cloud_down_world->points[i].intensity = m_cloud_down_lidar->points[i].intensity;
+        m_cloud_down_world->points.at(i).x = point(0);
+        m_cloud_down_world->points.at(i).y = point(1);
+        m_cloud_down_world->points.at(i).z = point(2);
+        m_cloud_down_world->points.at(i).intensity = m_cloud_down_lidar->points.at(i).intensity;
         // 如果该点附近没有近邻点则需要添加到地图中
-        if (m_nearest_points[i].empty())
+        if (m_nearest_points.at(i).empty())
         {
-            point_to_add.push_back(m_cloud_down_world->points[i]);
+            point_to_add.push_back(m_cloud_down_world->points.at(i));
             continue;
         }
 
@@ -168,21 +168,38 @@ void LidarProcessor::process(SyncPackage &package)
         pcl::copyPointCloud(*package.cloud, *m_cloud_down_lidar);
     }
     trimCloudMap();
+
+    // Ensure pre-allocated cloud size enough
+
+    if (m_cloud_down_lidar->size() > m_cloud_down_world->size())
+    {
+        auto start = std::chrono::system_clock::now();
+        std::cout << "Preallocated size: " << m_cloud_down_world->size() << std::endl;
+        std::cout << "Reallocate Cloud Size: " << m_cloud_down_lidar->size() << std::endl;
+        auto new_size = m_cloud_down_lidar->size();
+        m_cloud_down_world.reset(new CloudType(new_size, 1));
+        m_norm_vec.reset(new CloudType(new_size, 1));
+        m_effect_cloud_lidar.reset(new CloudType(new_size, 1));
+        m_effect_norm_vec.reset(new CloudType(new_size, 1));
+        m_nearest_points.resize(new_size);
+        m_point_selected_flag.resize(new_size, false);
+        auto end = std::chrono::system_clock::now();
+        std::cout << "Reallocate Time: " << std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count() << " ms" << std::endl;
+    }
+
+
     m_kf->update();
     incrCloudMap();
 }
 
 void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
 {
-    int size = m_cloud_down_lidar->size();
-#ifdef MP_EN
-    omp_set_num_threads(MP_PROC_NUM);
-#pragma omp parallel for
-#endif
-    for (int i = 0; i < size; i++)
+    size_t size = m_cloud_down_lidar->size();
+
+    for (size_t i = 0; i < size; i++)
     {
-        PointType &point_body = m_cloud_down_lidar->points[i];
-        PointType &point_world = m_cloud_down_world->points[i];
+        PointType &point_body = m_cloud_down_lidar->points.at(i);
+        PointType &point_world = m_cloud_down_world->points.at(i);
         Eigen::Vector3d point_body_vec(point_body.x, point_body.y, point_body.z);
         Eigen::Vector3d point_world_vec = state.r_wi * (state.r_il * point_body_vec + state.t_il) + state.t_wi;
         point_world.x = point_world_vec(0);
@@ -190,7 +207,7 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
         point_world.z = point_world_vec(2);
         point_world.intensity = point_body.intensity;
         std::vector<float> point_sq_dist(m_config.near_search_num);
-        auto &points_near = m_nearest_points[i];
+        auto &points_near = m_nearest_points.at(i);
         m_ikdtree->Nearest_Search(point_world, m_config.near_search_num, points_near, point_sq_dist);
         if (points_near.size() >= static_cast<size_t>(m_config.near_search_num) && point_sq_dist[m_config.near_search_num - 1] <= 5)
             m_point_selected_flag[i] = true;
@@ -208,16 +225,16 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
             if (s > 0.9)
             {
                 m_point_selected_flag[i] = true;
-                m_norm_vec->points[i].x = pabcd(0);
-                m_norm_vec->points[i].y = pabcd(1);
-                m_norm_vec->points[i].z = pabcd(2);
-                m_norm_vec->points[i].intensity = pd2;
+                m_norm_vec->points.at(i).x = pabcd(0);
+                m_norm_vec->points.at(i).y = pabcd(1);
+                m_norm_vec->points.at(i).z = pabcd(2);
+                m_norm_vec->points.at(i).intensity = pd2;
             }
         }
     }
 
-    int effect_feat_num = 0;
-    for (int i = 0; i < size; i++)
+    size_t effect_feat_num = 0;
+    for (size_t i = 0; i < size; i++)
     {
         if (!m_point_selected_flag[i])
             continue;
@@ -235,7 +252,7 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
     share_data.H.setZero();
     share_data.b.setZero();
     Eigen::Matrix<double, 1, 12> J;
-    for (int i = 0; i < effect_feat_num; i++)
+    for (size_t i = 0; i < effect_feat_num; i++)
     {
         J.setZero();
         const PointType &laser_p = m_effect_cloud_lidar->points[i];
