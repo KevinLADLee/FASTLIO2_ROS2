@@ -265,33 +265,61 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
         }
     }
 
-
+    // 第一个并行化循环：点云变换和最近邻搜索
+    #pragma omp parallel for schedule(dynamic, 64) if(size > 200)
     for (size_t i = 0; i < size; i++)
     {
         PointType &point_body = m_cloud_down_lidar->points.at(i);
         PointType &point_world = m_cloud_down_world->points.at(i);
+
+        // 点云变换（无数据依赖，可以并行）
         Eigen::Vector3d point_body_vec(point_body.x, point_body.y, point_body.z);
         Eigen::Vector3d point_world_vec = state.r_wi * (state.r_il * point_body_vec + state.t_il) + state.t_wi;
         point_world.x = point_world_vec(0);
         point_world.y = point_world_vec(1);
         point_world.z = point_world_vec(2);
         point_world.intensity = point_body.intensity;
+
+        // 最近邻搜索（ikd-tree 是线程安全的）
         std::vector<float> point_sq_dist(m_config.near_search_num);
         auto &points_near = m_nearest_points.at(i);
         m_ikdtree->Nearest_Search(point_world, m_config.near_search_num, points_near, point_sq_dist);
-        if (points_near.size() >= static_cast<size_t>(m_config.near_search_num) && point_sq_dist[m_config.near_search_num - 1] <= 5)
+
+        // 初步筛选有效点
+        if (points_near.size() >= static_cast<size_t>(m_config.near_search_num) &&
+            point_sq_dist[m_config.near_search_num - 1] <= 5)
+        {
             m_point_selected_flag[i] = true;
+        }
         else
+        {
             m_point_selected_flag[i] = false;
+        }
+    }
+
+    // 第二个并行化循环：平面拟合和特征点筛选
+    #pragma omp parallel for schedule(dynamic, 32) if(size > 200)
+    for (size_t i = 0; i < size; i++)
+    {
         if (!m_point_selected_flag[i])
             continue;
 
+        const auto &points_near = m_nearest_points[i];
+        const PointType &point_body = m_cloud_down_lidar->points.at(i);
+
+        Eigen::Vector3d point_body_vec(point_body.x, point_body.y, point_body.z);
+        Eigen::Vector3d point_world_vec = state.r_wi * (state.r_il * point_body_vec + state.t_il) + state.t_wi;
+
         Eigen::Vector4d pabcd;
         m_point_selected_flag[i] = false;
-        if (esti_plane(points_near, 0.1, pabcd))
+
+        // 平面拟合（计算密集型，适合并行）
+        if (esti_plane(const_cast<PointVec&>(points_near), 0.1, pabcd))
         {
-            double pd2 = pabcd(0) * point_world_vec(0) + pabcd(1) * point_world_vec(1) + pabcd(2) * point_world_vec(2) + pabcd(3);
+            double pd2 = pabcd(0) * point_world_vec(0) + pabcd(1) * point_world_vec(1) +
+                        pabcd(2) * point_world_vec(2) + pabcd(3);
             double s = 1 - 0.9 * std::fabs(pd2) / std::sqrt(point_body_vec.norm());
+
             if (s > 0.9)
             {
                 m_point_selected_flag[i] = true;
@@ -303,8 +331,8 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
         }
     }
 
+    // 收集有效特征点（串行执行，避免数据竞争）
     size_t effect_feat_num = 0;
-    // 确保有效特征点云容器大小足够
     {
         std::lock_guard<std::mutex> lock(m_cloud_mutex);
         if (m_effect_cloud_lidar->points.size() < size)
@@ -322,36 +350,71 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
         m_effect_norm_vec->points[effect_feat_num] = m_norm_vec->points[i];
         effect_feat_num++;
     }
+
     if (effect_feat_num < 1)
     {
         share_data.valid = false;
         std::cerr << "NO Effective Points!" << std::endl;
         return;
     }
+
     share_data.valid = true;
     share_data.H.setZero();
     share_data.b.setZero();
-    Eigen::Matrix<double, 1, 12> J;
-    for (size_t i = 0; i < effect_feat_num; i++)
+
+    // 第三个并行化循环：雅可比矩阵计算和累加
+    // 使用线程本地变量避免数据竞争
+    Eigen::Matrix<double, 12, 12> H_total = Eigen::Matrix<double, 12, 12>::Zero();
+    Eigen::Matrix<double, 12, 1> b_total = Eigen::Matrix<double, 12, 1>::Zero();
+
+    #pragma omp parallel if(effect_feat_num > 100)
     {
-        J.setZero();
-        const PointType &laser_p = m_effect_cloud_lidar->points[i];
-        const PointType &norm_p = m_effect_norm_vec->points[i];
-        Eigen::Vector3d laser_p_vec(laser_p.x, laser_p.y, laser_p.z);
-        Eigen::Vector3d norm_vec(norm_p.x, norm_p.y, norm_p.z);
-        Eigen::Matrix<double, 1, 3> B = -norm_vec.transpose() * state.r_wi * Sophus::SO3d::hat(state.r_il * laser_p_vec + state.t_wi);
-        J.block<1, 3>(0, 0) = B;
-        J.block<1, 3>(0, 3) = norm_vec.transpose();
-        if (m_config.esti_il)
+        // 线程本地累加器
+        Eigen::Matrix<double, 12, 12> H_local = Eigen::Matrix<double, 12, 12>::Zero();
+        Eigen::Matrix<double, 12, 1> b_local = Eigen::Matrix<double, 12, 1>::Zero();
+
+        #pragma omp for schedule(static, 32) nowait
+        for (size_t i = 0; i < effect_feat_num; i++)
         {
-            Eigen::Matrix<double, 1, 3> C = -norm_vec.transpose() * state.r_wi * state.r_il * Sophus::SO3d::hat(laser_p_vec);
-            Eigen::Matrix<double, 1, 3> D = norm_vec.transpose() * state.r_wi;
-            J.block<1, 3>(0, 6) = C;
-            J.block<1, 3>(0, 9) = D;
+            Eigen::Matrix<double, 1, 12> J;
+            J.setZero();
+
+            const PointType &laser_p = m_effect_cloud_lidar->points[i];
+            const PointType &norm_p = m_effect_norm_vec->points[i];
+
+            Eigen::Vector3d laser_p_vec(laser_p.x, laser_p.y, laser_p.z);
+            Eigen::Vector3d norm_vec(norm_p.x, norm_p.y, norm_p.z);
+
+            // 计算雅可比矩阵
+            Eigen::Matrix<double, 1, 3> B = -norm_vec.transpose() * state.r_wi *
+                                           Sophus::SO3d::hat(state.r_il * laser_p_vec + state.t_wi);
+            J.block<1, 3>(0, 0) = B;
+            J.block<1, 3>(0, 3) = norm_vec.transpose();
+
+            if (m_config.esti_il)
+            {
+                Eigen::Matrix<double, 1, 3> C = -norm_vec.transpose() * state.r_wi * state.r_il *
+                                               Sophus::SO3d::hat(laser_p_vec);
+                Eigen::Matrix<double, 1, 3> D = norm_vec.transpose() * state.r_wi;
+                J.block<1, 3>(0, 6) = C;
+                J.block<1, 3>(0, 9) = D;
+            }
+
+            // 本地累加
+            H_local += J.transpose() * m_config.lidar_cov_inv * J;
+            b_local += J.transpose() * m_config.lidar_cov_inv * norm_p.intensity;
         }
-        share_data.H += J.transpose() * m_config.lidar_cov_inv * J;
-        share_data.b += J.transpose() * m_config.lidar_cov_inv * norm_p.intensity;
+
+        // 临界区：合并本地结果到全局结果
+        #pragma omp critical
+        {
+            H_total += H_local;
+            b_total += b_local;
+        }
     }
+
+    share_data.H = H_total;
+    share_data.b = b_total;
 }
 
 CloudType::Ptr LidarProcessor::transformCloud(CloudType::Ptr inp, const M3D &r, const V3D &t)

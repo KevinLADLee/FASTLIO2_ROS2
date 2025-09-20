@@ -16,8 +16,6 @@ set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -pthread -fexceptions")
 
 add_compile_definitions(SOPHUS_USE_BASIC_LOGGING)
 
-add_definitions(-DMP_EN)
-add_definitions(-DMP_PROC_NUM=2)
 
 # find dependencies
 find_package(ament_cmake REQUIRED)
@@ -38,8 +36,14 @@ find_package(Sophus REQUIRED)
 find_package(yaml-cpp REQUIRED)
 
 
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${OpenMP_CXX_FLAGS}")
-set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS}   ${OpenMP_C_FLAGS}")
+if (OPENMP_FOUND)
+  message(STATUS "OpenMP found")
+  add_definitions(-DMP_EN)
+  set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${OpenMP_C_FLAGS}")
+  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${OpenMP_CXX_FLAGS}")
+else()
+  message(STATUS "OpenMP not found")
+endif()
 
 set(SRC_LIST src/map_builder/commons.cpp
              src/map_builder/ieskf.cpp

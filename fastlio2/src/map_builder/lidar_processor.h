@@ -7,6 +7,12 @@
 #include <mutex>
 #include <rclcpp/rclcpp.hpp>
 
+
+#ifdef MP_EN
+#include <omp.h>
+#endif
+
+
 struct LocalMap
 {
     bool initialed = false;
@@ -28,6 +34,16 @@ public:
     void process(SyncPackage &package);
 
     void updateLossFunc(State &state, SharedState &share_data);
+
+    void setNumThreads(int num_threads)
+    {
+#ifdef MP_EN
+        omp_set_num_threads(num_threads);
+        RCLCPP_INFO(rclcpp::get_logger("LidarProcessor"), "OpenMP enabled with %d threads", num_threads);
+#else
+        RCLCPP_WARN(rclcpp::get_logger("LidarProcessor"), "OpenMP not available, single-threaded execution");
+#endif
+    }
 
     static CloudType::Ptr transformCloud(CloudType::Ptr inp, const M3D &r, const V3D &t);
     M3D r_wl() { return m_kf->x().r_wi * m_kf->x().r_il; }
