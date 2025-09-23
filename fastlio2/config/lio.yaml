@@ -2,6 +2,7 @@ imu_topic: /livox/imu
 lidar_topic: /livox/lidar
 
 lidar_type: livox # livox or hesai or velody
+imu_unit: g
 
 body_frame: body
 world_frame: lidar

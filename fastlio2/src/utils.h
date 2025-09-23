@@ -6,9 +6,13 @@
 #include <pcl_conversions/pcl_conversions.h>
 #include <std_msgs/msg/header.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
-// #include <livox_ros_driver2/msg/custom_msg.hpp>
 #include <sensor_msgs/point_cloud2_iterator.hpp>
 #include <builtin_interfaces/msg/time.hpp>
+
+// Conditional includes for different lidar types
+#ifdef LIVOX_LIDAR_EN
+#include <livox_ros_driver2/msg/custom_msg.hpp>
+#endif
 
 #define RESET "\033[0m"
 #define BLACK "\033[30m"  /* Black */
@@ -21,6 +25,7 @@
 #define WHITE "\033[37m"  /* White */
 
 
+// Point structure for Hesai lidar
 struct HesaiPointXYZIRT {
     PCL_ADD_POINT4D
     float intensity;
@@ -38,12 +43,13 @@ POINT_CLOUD_REGISTER_POINT_STRUCT(HesaiPointXYZIRT,
 class Utils
 {
 public:
-    // static pcl::PointCloud<pcl::PointXYZ>::Ptr convertToPCL(const sensor_msgs::msg::PointCloud2 &msg);
-    // static sensor_msgs::msg::PointCloud2 convertToROS(const pcl::PointCloud<pcl::PointXYZ>::Ptr &cloud);
+    // Time conversion utilities
     static double getSec(std_msgs::msg::Header &header);
-    
-    // static pcl::PointCloud<pcl::PointXYZINormal>::Ptr livox2PCL(const livox_ros_driver2::msg::CustomMsg::SharedPtr msg, int filter_num, double min_range = 0.5, double max_range = 20.0);
-    
+    static builtin_interfaces::msg::Time getTime(const double& sec);
+
+    // Lidar point cloud conversion functions
+
+    // Convert Hesai PointCloud2 message to PCL format
     static pcl::PointCloud<pcl::PointXYZINormal>::Ptr pc2ToPCL(
         const sensor_msgs::msg::PointCloud2::SharedPtr& msg,
         int filter_num,
@@ -53,6 +59,14 @@ public:
         const std::string& time_field = "time",
         const std::string& time_unit  = "s"   // "s" | "us" | "ns"
     );
-   
-    static builtin_interfaces::msg::Time getTime(const double& sec);
+
+    // Convert Livox CustomMsg to PCL format (enabled when LIVOX_LIDAR_EN is defined)
+#ifdef LIVOX_LIDAR_EN
+    static pcl::PointCloud<pcl::PointXYZINormal>::Ptr livox2PCL(
+        const livox_ros_driver2::msg::CustomMsg::SharedPtr msg,
+        int filter_num,
+        double min_range = 0.5,
+        double max_range = 20.0
+    );
+#endif
 };

@@ -15,11 +15,11 @@ pcl
 Eigen
 sophus
 gtsam
-livox_ros_driver2
+livox_ros_driver2 (可选，用于支持Livox激光雷达)
 ```
 
 ## 详细说明
-### 1.编译 LIVOX-SDK2
+### 1.编译 LIVOX-SDK2 (可选)
 ```shell
 git clone https://github.com/Livox-SDK/Livox-SDK2.git
 cd ./Livox-SDK2/
@@ -29,7 +29,7 @@ cmake .. && make -j
 sudo make install
 ```
 
-### 2.编译 livox_ros_driver2
+### 2.编译 livox_ros_driver2 (可选)
 ```shell
 mkdir -r ws_livox/src
 git clone https://github.com/Livox-SDK/livox_ros_driver2.git ws_livox/src/livox_ros_driver2
@@ -38,7 +38,7 @@ source /opt/ros/humble/setup.sh
 ./build.sh humble
 ```
 
-### 3.编译 Sophus
+### 3.编译 Sophus (必须)
 ```shell
 git clone https://github.com/strasdat/Sophus.git
 cd Sophus
@@ -50,6 +50,18 @@ sudo make install
 ```
 
 **新的Sophus依赖fmt，可以在CMakeLists.txt中添加add_compile_definitions(SOPHUS_USE_BASIC_LOGGING)去除，否则会报错**
+
+### 4.编译 FASTLIO2
+```shell
+cd /your_ros2_workspace/src
+git clone https://github.com/your_repo/FASTLIO2_ROS2.git
+cd ..
+colcon build --packages-select fastlio2
+```
+
+## 支持的激光雷达类型
+1. Livox系列激光雷达（需要编译时启用LIVOX_LIDAR_EN选项）
+2. Hesai系列激光雷达（默认支持）
 
 
 ## 实例数据集
@@ -107,6 +119,17 @@ ros2 service call /hba/refine_map interface/srv/RefineMap "{"maps_path": "your m
 1. [FASTLIO2](https://github.com/hku-mars/FAST_LIO)
 2. [BLAM](https://github.com/hku-mars/BALM)
 3. [HBA](https://github.com/hku-mars/HBA)
-## 性能相关的问题
-该代码主要使用timerCB作为频率触发主函数，由于ROS2中的timer、subscriber以及service的回调实际上运行在同一个线程上，在电脑性能不是好的时候，会出现调用阻塞的情况，建议使用线程并发的方式将耗时的回调独立出来(如timerCB)来提升性能
+
+## 最近更新说明
+
+### 性能优化
+1. 添加OpenMP并行计算支持
+2. 优化点云容器管理，使用动态容量调整策略
+3. 改进线程安全性，添加互斥锁保护共享数据结构
+
+### 多激光雷达支持
+1. 支持Hesai系列激光雷达（默认支持）
+2. 支持Livox系列激光雷达（需编译时启用）
+3. 统一配置接口，通过lidar_type参数选择激光雷达类型
+
 
