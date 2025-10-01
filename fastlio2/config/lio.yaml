@@ -34,3 +34,14 @@ r_il: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
 t_il: [-0.011, -0.02329, 0.04412]
 
 lidar_cov_inv: 1000.0
+
+# PGO parameters
+enable_pgo: true
+key_pose_delta_deg: 10.0
+key_pose_delta_trans: 1.0
+loop_search_radius: 2.0
+loop_time_tresh: 30.0
+loop_score_tresh: 0.2
+loop_submap_half_range: 5
+submap_resolution: 0.1
+min_loop_detect_duration: 5.0

@@ -157,6 +157,18 @@ public:
         }
 
         m_hba->writePoses(file_path);
+
+        // Save final optimized map as PCD
+        std::filesystem::path pcd_path = par_path / "final_map.pcd";
+        pcl::PointCloud<pcl::PointXYZI>::Ptr final_map = m_hba->getMapPoints();
+        if (final_map && final_map->size() > 0)
+        {
+            m_voxel_grid.setInputCloud(final_map);
+            m_voxel_grid.filter(*final_map);
+            pcl::io::savePCDFileBinary(pcd_path.string(), *final_map);
+            RCLCPP_INFO(this->get_logger(), "Saved final map PCD with %lu points to %s", final_map->size(), pcd_path.c_str());
+        }
+
         response->success = true;
         response->message = "save poses success!";
         return;

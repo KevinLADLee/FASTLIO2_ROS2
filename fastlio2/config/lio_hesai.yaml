@@ -6,13 +6,13 @@ imu_unit: m/s2 # or g
 
 body_frame: body
 world_frame: lidar
-print_time_cost: false
+print_time_cost: true
 
 lidar_filter_num: 5
 lidar_min_range: 0.5
 lidar_max_range: 50.0
-scan_resolution: 0.2
-map_resolution: 0.5
+scan_resolution: 0.15
+map_resolution: 0.3
 
 cube_len: 300
 det_range: 60
@@ -35,3 +35,15 @@ r_il: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
 t_il: [0.0, 0.0, 0.12]
 
 lidar_cov_inv: 1000.0
+
+# PGO parameters
+enable_pgo: true
+map_frame: map
+key_pose_delta_deg: 10.0
+key_pose_delta_trans: 1.0
+loop_search_radius: 2.0
+loop_time_tresh: 30.0
+loop_score_tresh: 0.2
+loop_submap_half_range: 5
+submap_resolution: 0.1
+min_loop_detect_duration: 5.0

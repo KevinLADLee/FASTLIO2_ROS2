@@ -29,6 +29,8 @@ find_package(yaml-cpp REQUIRED)
 # Optional dependencies
 find_package(livox_ros_driver2 QUIET)
 find_package(OpenMP QUIET)
+find_package(GTSAM QUIET)
+find_package(visualization_msgs QUIET)
 
 # Set source files
 set(SRC_LIST
@@ -39,6 +41,12 @@ set(SRC_LIST
   src/map_builder/lidar_processor.cpp
   src/map_builder/map_builder.cpp
   src/utils.cpp
+)
+
+# PGO sources (conditional)
+set(PGO_SRC_LIST
+  src/pgo/commons.cpp
+  src/pgo/simple_pgo.cpp
 )
 
 # Create executable
@@ -63,6 +71,15 @@ if(livox_ros_driver2_FOUND)
   message(STATUS "livox_ros_driver2 found")
   list(APPEND FASTLIO2_DEPENDENCIES livox_ros_driver2)
   target_compile_definitions(lio_node PRIVATE LIVOX_LIDAR_EN)
+endif()
+
+# Add PGO support if GTSAM is found
+if(GTSAM_FOUND AND visualization_msgs_FOUND)
+  message(STATUS "GTSAM and visualization_msgs found - enabling PGO support")
+  target_sources(lio_node PRIVATE ${PGO_SRC_LIST})
+  list(APPEND FASTLIO2_DEPENDENCIES visualization_msgs)
+  target_compile_definitions(lio_node PRIVATE PGO_EN)
+  target_link_libraries(lio_node gtsam)
 endif()
 
 ament_target_dependencies(lio_node ${FASTLIO2_DEPENDENCIES})
@@ -99,6 +116,11 @@ if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     -Wpedantic
   )
 endif()
+
+# Add include directories for header files
+target_include_directories(lio_node PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
 
 
 install(TARGETS lio_node DESTINATION lib/${PROJECT_NAME})

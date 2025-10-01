@@ -17,6 +17,17 @@
 #include "map_builder/commons.h"
 #include "map_builder/map_builder.h"
 
+#ifdef PGO_EN
+#include "pgo/commons.h"
+#include "pgo/simple_pgo.h"
+#include <visualization_msgs/msg/marker_array.hpp>
+#include <visualization_msgs/msg/marker.hpp>
+#include <queue>
+#include <thread>
+#include <atomic>
+#include <condition_variable>
+#endif
+
 #include <pcl_conversions/pcl_conversions.h>
 #include "tf2_ros/transform_broadcaster.h"
 #include <geometry_msgs/msg/transform_stamped.hpp>
@@ -34,6 +45,13 @@ struct NodeConfig
     std::string body_frame = "body";
     std::string world_frame = "lidar";
     bool print_time_cost = false;
+
+    // PGO parameters
+    bool enable_pgo = false;
+    std::string map_frame = "map";
+#ifdef PGO_EN
+    PgoConfig pgo_config;
+#endif
 };
 
 struct StateData
@@ -49,6 +67,15 @@ struct StateData
     std::deque<std::pair<double, pcl::PointCloud<pcl::PointXYZINormal>::Ptr>> lidar_buffer;
     nav_msgs::msg::Path path;
     bool processing = false;   // 新增：标记是否正在处理数据
+
+#ifdef PGO_EN
+    // PGO thread management
+    std::mutex pgo_mutex;
+    std::queue<CloudWithPose> pgo_buffer;
+    std::thread pgo_thread;
+    std::atomic<bool> pgo_thread_running{false};
+    std::condition_variable pgo_cv;
+#endif
 };
 
 class LIONode : public rclcpp::Node
@@ -102,7 +129,35 @@ public:
         m_kf = std::make_shared<IESKF>();
         m_builder = std::make_shared<MapBuilder>(m_builder_config, m_kf);
         m_timer = this->create_wall_timer(20ms, std::bind(&LIONode::timerCB, this), cbg_timer_);
+
+#ifdef PGO_EN
+        // Initialize PGO if enabled
+        if (m_node_config.enable_pgo) {
+            m_pgo = std::make_shared<SimplePGO>(m_node_config.pgo_config);
+            m_loop_marker_pub = this->create_publisher<visualization_msgs::msg::MarkerArray>("pgo/loop_markers", 1000);
+
+            // Start PGO thread
+            m_state_data.pgo_thread_running = true;
+            m_state_data.pgo_thread = std::thread(&LIONode::pgoThreadFunction, this);
+
+            RCLCPP_INFO(this->get_logger(), "PGO thread started successfully");
+        }
+#endif
     }
+
+#ifdef PGO_EN
+    ~LIONode() {
+        // Clean shutdown of PGO thread
+        if (m_node_config.enable_pgo && m_state_data.pgo_thread_running) {
+            m_state_data.pgo_thread_running = false;
+            m_state_data.pgo_cv.notify_all();
+            if (m_state_data.pgo_thread.joinable()) {
+                m_state_data.pgo_thread.join();
+            }
+            RCLCPP_INFO(this->get_logger(), "PGO thread stopped");
+        }
+    }
+#endif
 
     void loadParameters()
     {
@@ -151,6 +206,24 @@ public:
         m_builder_config.t_il << t_il_vec[0], t_il_vec[1], t_il_vec[2];
         m_builder_config.r_il << r_il_vec[0], r_il_vec[1], r_il_vec[2], r_il_vec[3], r_il_vec[4], r_il_vec[5], r_il_vec[6], r_il_vec[7], r_il_vec[8];
         m_builder_config.lidar_cov_inv = config["lidar_cov_inv"].as<double>();
+
+        // Load PGO parameters
+        m_node_config.enable_pgo = config["enable_pgo"].as<bool>();
+        m_node_config.map_frame = config["map_frame"].as<std::string>();
+
+#ifdef PGO_EN
+        if (m_node_config.enable_pgo) {
+            m_node_config.pgo_config.key_pose_delta_deg = config["key_pose_delta_deg"].as<double>();
+            m_node_config.pgo_config.key_pose_delta_trans = config["key_pose_delta_trans"].as<double>();
+            m_node_config.pgo_config.loop_search_radius = config["loop_search_radius"].as<double>();
+            m_node_config.pgo_config.loop_time_tresh = config["loop_time_tresh"].as<double>();
+            m_node_config.pgo_config.loop_score_tresh = config["loop_score_tresh"].as<double>();
+            m_node_config.pgo_config.loop_submap_half_range = config["loop_submap_half_range"].as<int>();
+            m_node_config.pgo_config.submap_resolution = config["submap_resolution"].as<double>();
+            m_node_config.pgo_config.min_loop_detect_duration = config["min_loop_detect_duration"].as<double>();
+            RCLCPP_INFO(this->get_logger(), "PGO is enabled");
+        }
+#endif
     }
 
     void imuCB(const sensor_msgs::msg::Imu::SharedPtr msg)
@@ -382,7 +455,162 @@ public:
         publishCloud(m_world_cloud_pub, world_cloud, m_node_config.world_frame, m_package.cloud_end_time);
 
         publishPath(m_path_pub, m_node_config.world_frame, m_package.cloud_end_time);
+
+#ifdef PGO_EN
+        // Feed data to PGO thread if enabled
+        if (m_node_config.enable_pgo) {
+            feedPGOThread(body_cloud, m_package.cloud_end_time);
+        }
+#endif
     }
+
+#ifdef PGO_EN
+    void feedPGOThread(CloudType::Ptr body_cloud, double timestamp) {
+        CloudWithPose cp;
+        cp.pose.setTime(static_cast<int32_t>(timestamp),
+                        static_cast<uint32_t>((timestamp - static_cast<int32_t>(timestamp)) * 1e9));
+
+        // Get current pose from LIO
+        cp.pose.r = m_kf->x().r_wi;
+        cp.pose.t = m_kf->x().t_wi;
+
+        // Convert PointXYZINormal to PointXYZI for PGO
+        cp.cloud = PgoCloudType::Ptr(new PgoCloudType);
+        cp.cloud->reserve(body_cloud->size());
+        for (const auto& point : body_cloud->points) {
+            PgoPointType pgo_point;
+            pgo_point.x = point.x;
+            pgo_point.y = point.y;
+            pgo_point.z = point.z;
+            pgo_point.intensity = point.intensity;
+            cp.cloud->points.push_back(pgo_point);
+        }
+        cp.cloud->width = cp.cloud->points.size();
+        cp.cloud->height = 1;
+        cp.cloud->is_dense = false;
+
+        // Add to PGO buffer
+        {
+            std::lock_guard<std::mutex> lock(m_state_data.pgo_mutex);
+            m_state_data.pgo_buffer.push(cp);
+        }
+        m_state_data.pgo_cv.notify_one();
+    }
+
+    void pgoThreadFunction() {
+        RCLCPP_INFO(this->get_logger(), "PGO thread function started");
+
+        while (m_state_data.pgo_thread_running) {
+            std::unique_lock<std::mutex> lock(m_state_data.pgo_mutex);
+
+            // Wait for data or shutdown signal
+            m_state_data.pgo_cv.wait(lock, [this] {
+                return !m_state_data.pgo_buffer.empty() || !m_state_data.pgo_thread_running;
+            });
+
+            if (!m_state_data.pgo_thread_running) {
+                break;
+            }
+
+            // Process all available data
+            std::queue<CloudWithPose> local_buffer;
+            local_buffer.swap(m_state_data.pgo_buffer);
+            lock.unlock();
+
+            // Process each cloud-pose pair
+            while (!local_buffer.empty()) {
+                CloudWithPose cp = local_buffer.front();
+                local_buffer.pop();
+
+                // Add key pose to PGO
+                if (m_pgo->addKeyPose(cp)) {
+                    // Search for loop closures
+                    m_pgo->searchForLoopPairs();
+
+                    // Perform graph optimization
+                    m_pgo->smoothAndUpdate();
+
+                    // Publish visualization markers
+                    publishLoopMarkers();
+                }
+            }
+        }
+
+        RCLCPP_INFO(this->get_logger(), "PGO thread function ended");
+    }
+
+    void publishLoopMarkers() {
+        if (m_loop_marker_pub->get_subscription_count() == 0) {
+            return;
+        }
+
+        if (m_pgo->historyPairs().size() == 0) {
+            return;
+        }
+
+        auto now = this->now();
+        visualization_msgs::msg::MarkerArray marker_array;
+
+        // Create nodes marker
+        visualization_msgs::msg::Marker nodes_marker;
+        nodes_marker.header.frame_id = m_node_config.map_frame;
+        nodes_marker.header.stamp = now;
+        nodes_marker.ns = "pgo_nodes";
+        nodes_marker.id = 0;
+        nodes_marker.type = visualization_msgs::msg::Marker::SPHERE_LIST;
+        nodes_marker.action = visualization_msgs::msg::Marker::ADD;
+        nodes_marker.pose.orientation.w = 1.0;
+        nodes_marker.scale.x = 0.3;
+        nodes_marker.scale.y = 0.3;
+        nodes_marker.scale.z = 0.3;
+        nodes_marker.color.r = 1.0;
+        nodes_marker.color.g = 0.8;
+        nodes_marker.color.b = 0.0;
+        nodes_marker.color.a = 1.0;
+
+        // Create edges marker
+        visualization_msgs::msg::Marker edges_marker;
+        edges_marker.header.frame_id = m_node_config.map_frame;
+        edges_marker.header.stamp = now;
+        edges_marker.ns = "pgo_edges";
+        edges_marker.id = 1;
+        edges_marker.type = visualization_msgs::msg::Marker::LINE_LIST;
+        edges_marker.action = visualization_msgs::msg::Marker::ADD;
+        edges_marker.pose.orientation.w = 1.0;
+        edges_marker.scale.x = 0.1;
+        edges_marker.color.r = 0.0;
+        edges_marker.color.g = 0.8;
+        edges_marker.color.b = 0.0;
+        edges_marker.color.a = 1.0;
+
+        // Fill markers with loop closure data
+        std::vector<KeyPoseWithCloud> &poses = m_pgo->keyPoses();
+        std::vector<std::pair<size_t, size_t>> &pairs = m_pgo->historyPairs();
+
+        for (size_t i = 0; i < pairs.size(); i++) {
+            size_t i1 = pairs[i].first;
+            size_t i2 = pairs[i].second;
+
+            geometry_msgs::msg::Point p1, p2;
+            p1.x = poses[i1].t_global.x();
+            p1.y = poses[i1].t_global.y();
+            p1.z = poses[i1].t_global.z();
+
+            p2.x = poses[i2].t_global.x();
+            p2.y = poses[i2].t_global.y();
+            p2.z = poses[i2].t_global.z();
+
+            nodes_marker.points.push_back(p1);
+            nodes_marker.points.push_back(p2);
+            edges_marker.points.push_back(p1);
+            edges_marker.points.push_back(p2);
+        }
+
+        marker_array.markers.push_back(nodes_marker);
+        marker_array.markers.push_back(edges_marker);
+        m_loop_marker_pub->publish(marker_array);
+    }
+#endif
 
 private:
     // Callback groups for thread management
@@ -417,6 +645,12 @@ private:
     std::shared_ptr<IESKF> m_kf;
     std::shared_ptr<MapBuilder> m_builder;
     std::shared_ptr<tf2_ros::TransformBroadcaster> m_tf_broadcaster;
+
+#ifdef PGO_EN
+    // PGO-related members
+    std::shared_ptr<SimplePGO> m_pgo;
+    rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr m_loop_marker_pub;
+#endif
 };
 
 int main(int argc, char **argv)
